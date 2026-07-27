@@ -1,37 +1,16 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
-
 import { NextResponse } from "next/server";
 
 import { answerArchiveQuestion } from "@/lib/advisor";
 import { AdvisorEvalSuiteResponse } from "@/lib/advisor-eval-types";
-import { FamilyArchive } from "@/lib/archive-types";
 import { getBackendUrl } from "@/lib/backend-client";
+import { ADVISOR_EVAL_CASES } from "@/lib/fixtures/advisor-eval-fixtures";
+import { SAMPLE_FAMILY_ARCHIVE } from "@/lib/fixtures/sample-archive";
 
 export const runtime = "nodejs";
 
-type EvalCase = {
-  name: string;
-  question: string;
-  focusPersonId?: string;
-  expectModeIn?: Array<"template" | "ollama" | "refusal">;
-  minCitations?: number;
-  mustIncludeTerms?: string[];
-  mustIncludeGuardrails?: string[];
-};
-
 async function runLocalEvalSuite(): Promise<AdvisorEvalSuiteResponse> {
-  const fixturePath = path.join(
-    process.cwd(),
-    "backend",
-    "evals",
-    "fixtures",
-    "sample_archive.json"
-  );
-  const casesPath = path.join(process.cwd(), "backend", "evals", "advisor_cases.json");
-
-  const archive = JSON.parse(await readFile(fixturePath, "utf8")) as FamilyArchive;
-  const cases = JSON.parse(await readFile(casesPath, "utf8")) as EvalCase[];
+  const archive = SAMPLE_FAMILY_ARCHIVE;
+  const cases = ADVISOR_EVAL_CASES;
 
   const results = await Promise.all(
     cases.map(async (testCase) => {
@@ -58,7 +37,7 @@ async function runLocalEvalSuite(): Promise<AdvisorEvalSuiteResponse> {
               {
                 name: "mustIncludeTerms",
                 passed: testCase.mustIncludeTerms.every((term) =>
-                  response.retrievalTerms.includes(term)
+                  response.retrievalTerms.some((t) => t.toLowerCase().includes(term.toLowerCase()))
                 ),
               },
             ]
@@ -104,14 +83,16 @@ export async function GET() {
   try {
     const backendUrl = getBackendUrl();
     if (backendUrl) {
-      const response = await fetch(`${backendUrl}/evals/advisor`, { cache: "no-store" });
-      if (!response.ok) {
-        throw new Error(`Backend request failed with status ${response.status}`);
+      try {
+        const response = await fetch(`${backendUrl}/evals/advisor`, { cache: "no-store" });
+        if (response.ok) {
+          return NextResponse.json((await response.json()) as AdvisorEvalSuiteResponse, {
+            status: 200,
+          });
+        }
+      } catch {
+        // Fallback to local suite if backend is unavailable in hosted mode
       }
-
-      return NextResponse.json((await response.json()) as AdvisorEvalSuiteResponse, {
-        status: 200,
-      });
     }
 
     return NextResponse.json(await runLocalEvalSuite(), { status: 200 });

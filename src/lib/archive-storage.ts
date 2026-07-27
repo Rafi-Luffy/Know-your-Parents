@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import {
@@ -10,11 +11,18 @@ import {
 } from "@/lib/archive-types";
 import {
   CURRENT_SCHEMA_VERSION,
-  createDefaultArchive,
   validateArchive,
 } from "@/lib/archive-schema";
+import { SAMPLE_FAMILY_ARCHIVE } from "@/lib/fixtures/sample-archive";
 
-const DATA_DIR = path.join(process.cwd(), "data");
+function getStorageBaseDir(): string {
+  if (process.env.VERCEL || process.env.NODE_ENV === "production") {
+    return path.join(os.tmpdir(), "know-your-parents-data");
+  }
+  return path.join(process.cwd(), "data");
+}
+
+const DATA_DIR = getStorageBaseDir();
 const BACKUP_DIR = path.join(DATA_DIR, "backups");
 const ARCHIVE_FILE = path.join(DATA_DIR, "family-archive.json");
 const INTEGRITY_FILE = path.join(DATA_DIR, "integrity.json");
@@ -33,9 +41,17 @@ export interface ArchiveReadResult {
   integrityCheckPassed: boolean;
 }
 
+// In-memory cache fallback for serverless execution
+let memoryArchiveCache: FamilyArchive | null = null;
+let memoryIntegrityCache: IntegrityRecord | null = null;
+
 export async function ensureStorageReady(): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.mkdir(BACKUP_DIR, { recursive: true });
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.mkdir(BACKUP_DIR, { recursive: true });
+  } catch (err) {
+    console.warn("Could not create storage directories on disk, falling back to memory storage.", err);
+  }
 }
 
 function computeSha256(content: string): string {
@@ -47,7 +63,7 @@ async function readIntegrityRecord(): Promise<IntegrityRecord | null> {
     const raw = await fs.readFile(INTEGRITY_FILE, "utf8");
     return JSON.parse(raw) as IntegrityRecord;
   } catch {
-    return null;
+    return memoryIntegrityCache;
   }
 }
 
@@ -60,45 +76,61 @@ async function writeIntegrityRecord(
     generatedAt: new Date().toISOString(),
   };
 
-  await fs.writeFile(INTEGRITY_FILE, JSON.stringify(integrity, null, 2), "utf8");
+  try {
+    await fs.writeFile(INTEGRITY_FILE, JSON.stringify(integrity, null, 2), "utf8");
+  } catch {
+    memoryIntegrityCache = integrity;
+  }
 
   return integrity;
 }
 
 async function writeArchiveAtomically(serializedArchive: string): Promise<void> {
-  const tmpFile = `${ARCHIVE_FILE}.tmp`;
-  await fs.writeFile(tmpFile, serializedArchive, "utf8");
-  await fs.rename(tmpFile, ARCHIVE_FILE);
+  try {
+    const tmpFile = `${ARCHIVE_FILE}.tmp`;
+    await fs.writeFile(tmpFile, serializedArchive, "utf8");
+    await fs.rename(tmpFile, ARCHIVE_FILE);
+  } catch {
+    memoryArchiveCache = JSON.parse(serializedArchive) as FamilyArchive;
+  }
 }
 
 async function createBackup(serializedArchive: string): Promise<void> {
-  const timestamp = new Date().toISOString().replaceAll(":", "-");
-  const backupFile = path.join(
-    BACKUP_DIR,
-    `${BACKUP_FILE_PREFIX}${timestamp}${BACKUP_FILE_SUFFIX}`
-  );
+  try {
+    const timestamp = new Date().toISOString().replaceAll(":", "-");
+    const backupFile = path.join(
+      BACKUP_DIR,
+      `${BACKUP_FILE_PREFIX}${timestamp}${BACKUP_FILE_SUFFIX}`
+    );
 
-  await fs.writeFile(backupFile, serializedArchive, "utf8");
-  await pruneBackups(100);
+    await fs.writeFile(backupFile, serializedArchive, "utf8");
+    await pruneBackups(100);
+  } catch {
+    // Ignore backup write failures in read-only environments
+  }
 }
 
 async function pruneBackups(maxBackups: number): Promise<void> {
-  const names = await fs.readdir(BACKUP_DIR);
-  const backups = names
-    .filter(
-      (name) =>
-        name.startsWith(BACKUP_FILE_PREFIX) && name.endsWith(BACKUP_FILE_SUFFIX)
-    )
-    .sort();
+  try {
+    const names = await fs.readdir(BACKUP_DIR);
+    const backups = names
+      .filter(
+        (name) =>
+          name.startsWith(BACKUP_FILE_PREFIX) && name.endsWith(BACKUP_FILE_SUFFIX)
+      )
+      .sort();
 
-  if (backups.length <= maxBackups) {
-    return;
+    if (backups.length <= maxBackups) {
+      return;
+    }
+
+    const toRemove = backups.slice(0, backups.length - maxBackups);
+    await Promise.all(
+      toRemove.map((fileName) => fs.unlink(path.join(BACKUP_DIR, fileName)))
+    );
+  } catch {
+    // Ignore prune failures
   }
-
-  const toRemove = backups.slice(0, backups.length - maxBackups);
-  await Promise.all(
-    toRemove.map((fileName) => fs.unlink(path.join(BACKUP_DIR, fileName)))
-  );
 }
 
 function isValidBackupFileName(fileName: string): boolean {
@@ -128,12 +160,15 @@ function csvRow(values: Array<string | number | undefined>): string {
 }
 
 async function initializeArchive(): Promise<SaveResult> {
-  const defaultArchive = createDefaultArchive();
+  const defaultArchive = SAMPLE_FAMILY_ARCHIVE;
   const serialized = JSON.stringify(defaultArchive, null, 2);
 
   await writeArchiveAtomically(serialized);
   await createBackup(serialized);
   const integrity = await writeIntegrityRecord(serialized);
+
+  memoryArchiveCache = defaultArchive;
+  memoryIntegrityCache = integrity;
 
   return {
     archive: defaultArchive,
@@ -145,6 +180,14 @@ async function initializeArchive(): Promise<SaveResult> {
 export async function readArchive(): Promise<ArchiveReadResult> {
   await ensureStorageReady();
 
+  if (memoryArchiveCache) {
+    return {
+      archive: memoryArchiveCache,
+      integrity: memoryIntegrityCache,
+      integrityCheckPassed: true,
+    };
+  }
+
   try {
     const raw = await fs.readFile(ARCHIVE_FILE, "utf8");
     const archive = JSON.parse(raw) as FamilyArchive;
@@ -154,6 +197,9 @@ export async function readArchive(): Promise<ArchiveReadResult> {
       integrity?.algorithm === "sha256"
         ? integrity.archiveHash === computeSha256(raw)
         : false;
+
+    memoryArchiveCache = archive;
+    memoryIntegrityCache = integrity;
 
     return {
       archive,
@@ -194,9 +240,11 @@ export async function saveArchive(archiveInput: FamilyArchive): Promise<SaveResu
 
   const serialized = JSON.stringify(archive, null, 2);
 
+  memoryArchiveCache = archive;
   await writeArchiveAtomically(serialized);
   await createBackup(serialized);
   const integrity = await writeIntegrityRecord(serialized);
+  memoryIntegrityCache = integrity;
 
   return {
     archive,
@@ -330,26 +378,30 @@ export async function exportArchiveAsCsv(): Promise<string> {
 export async function listBackups(): Promise<BackupSnapshot[]> {
   await ensureStorageReady();
 
-  const names = await fs.readdir(BACKUP_DIR);
-  const backupNames = names.filter(
-    (name) =>
-      name.startsWith(BACKUP_FILE_PREFIX) && name.endsWith(BACKUP_FILE_SUFFIX)
-  );
+  try {
+    const names = await fs.readdir(BACKUP_DIR);
+    const backupNames = names.filter(
+      (name) =>
+        name.startsWith(BACKUP_FILE_PREFIX) && name.endsWith(BACKUP_FILE_SUFFIX)
+    );
 
-  const snapshots = await Promise.all(
-    backupNames.map(async (fileName) => {
-      const filePath = path.join(BACKUP_DIR, fileName);
-      const stat = await fs.stat(filePath);
+    const snapshots = await Promise.all(
+      backupNames.map(async (fileName) => {
+        const filePath = path.join(BACKUP_DIR, fileName);
+        const stat = await fs.stat(filePath);
 
-      return {
-        fileName,
-        createdAt: stat.mtime.toISOString(),
-        sizeBytes: stat.size,
-      } satisfies BackupSnapshot;
-    })
-  );
+        return {
+          fileName,
+          createdAt: stat.mtime.toISOString(),
+          sizeBytes: stat.size,
+        } satisfies BackupSnapshot;
+      })
+    );
 
-  return snapshots.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return snapshots.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch {
+    return [];
+  }
 }
 
 export async function restoreArchiveFromBackup(

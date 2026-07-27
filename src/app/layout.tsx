@@ -1,10 +1,11 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import { MainHeader } from "@/components/main-header";
 
 export const metadata: Metadata = {
-  title: "Know Your Parents | Open-Source AI Legacy Engine",
+  title: "Know Your Parents | A Private Home for Family Stories",
   description:
-    "A Next.js family legacy platform positioned as a zero-cost, open-source AI engineering project with durable archives, retrieval-ready memories, and multimodal pipeline ambitions.",
+    "Ask meaningful questions, preserve answers in their own voice, and build a private family memory archive that remains searchable, portable, and yours.",
 };
 
 export default function RootLayout({
@@ -14,7 +15,10 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body className="min-h-screen bg-[#F6F0E5] text-[#1E2925] font-sans antialiased">
+        <MainHeader />
+        <main>{children}</main>
+      </body>
     </html>
   );
 }
